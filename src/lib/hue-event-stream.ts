@@ -40,6 +40,7 @@ export class HueEventStream {
     private request?: ClientRequest;
     private response?: IncomingMessage;
     private reconnectTimer?: NodeJS.Timeout;
+    private connectTimer?: NodeJS.Timeout;
     private stopped = true;
     private handlers?: HueEventStreamHandlers;
     private eventQueue: Promise<void> = Promise.resolve();
@@ -52,6 +53,7 @@ export class HueEventStream {
     }
 
     public start(handlers: HueEventStreamHandlers): void {
+        if (!this.stopped) return;
         this.handlers = handlers;
         this.stopped = false;
         this.connect();
@@ -63,28 +65,37 @@ export class HueEventStream {
             clearTimeout(this.reconnectTimer);
             this.reconnectTimer = undefined;
         }
-        this.response?.destroy();
+        this.clearConnectTimer();
+        const response = this.response;
+        const request = this.request;
         this.response = undefined;
-        this.request?.destroy();
         this.request = undefined;
+        response?.destroy();
+        request?.destroy();
         this.agent.destroy();
     }
 
     private connect(): void {
-        if (this.stopped) {
+        if (this.stopped || this.request) {
             return;
         }
 
         let buffer = '';
-        let disconnected = false;
 
+        // Only the current request may trigger a reconnect. Late events from an
+        // old socket must not clear or destroy a newer connection.
         const disconnect = (error?: Error): void => {
-            if (disconnected) {
+            if (this.stopped || this.request !== request) {
                 return;
             }
-            disconnected = true;
+
+            this.clearConnectTimer();
+            const response = this.response;
             this.response = undefined;
             this.request = undefined;
+            response?.destroy();
+            request.destroy();
+
             if (error) {
                 this.handlers?.onError?.(error);
             }
@@ -92,7 +103,7 @@ export class HueEventStream {
             this.scheduleReconnect();
         };
 
-        this.request = https.get(
+        const request: ClientRequest = https.get(
             this.url,
             {
                 agent: this.agent,
@@ -102,29 +113,51 @@ export class HueEventStream {
                 },
             },
             response => {
+                response.on('error', error => disconnect(error));
+                if (this.stopped || this.request !== request) {
+                    response.destroy();
+                    return;
+                }
+                this.clearConnectTimer();
                 this.response = response;
 
                 if (response.statusCode !== 200) {
-                    response.resume();
                     disconnect(new Error(`Hue event stream returned HTTP ${response.statusCode ?? 'unknown'}`));
                     return;
                 }
 
                 this.reconnectAttempt = 0;
                 response.setEncoding('utf8');
-                this.handlers?.onConnected?.();
-
                 response.on('data', (chunk: string) => {
+                    if (this.stopped || this.request !== request) return;
                     buffer += chunk;
                     buffer = this.consumeSseFrames(buffer);
                 });
                 response.on('end', () => disconnect());
                 response.on('close', () => disconnect());
-                response.on('error', error => disconnect(error));
+                response.on('aborted', () => disconnect());
+                this.handlers?.onConnected?.();
             },
         );
 
-        this.request.on('error', error => disconnect(error));
+        this.request = request;
+        request.on('error', error => disconnect(error));
+        request.on('close', () => disconnect());
+
+        // Detect half-open TCP connections, even when Hue sends no events.
+        request.setSocketKeepAlive(true, 10_000);
+
+        // Bound connection setup only; an established SSE stream may be idle.
+        this.connectTimer = setTimeout(() => {
+            disconnect(new Error('Hue event stream connection timed out'));
+        }, 15_000);
+    }
+
+    private clearConnectTimer(): void {
+        if (this.connectTimer) {
+            clearTimeout(this.connectTimer);
+            this.connectTimer = undefined;
+        }
     }
 
     /** Parse complete SSE frames and return the unconsumed tail. */
